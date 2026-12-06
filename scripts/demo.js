@@ -15,6 +15,7 @@ const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teams-watcher-demo-'));
 const cfg = normalise({
   ...example, stateDir, promptsDir: path.join(root, 'prompts'), transport: { type: 'file' },
   copilot: { command: [process.execPath, path.join(root, 'scripts', 'fake-copilot.js')] },
+  discovery: { enabled: false },
   projects: { orders: { ...example.projects.orders, cwd: root } },
   routes: example.routes.map((route) => (route.id === 'ticket' ? { ...route, allowedSenders: ['Priya'] } : route)),
 });

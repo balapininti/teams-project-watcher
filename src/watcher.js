@@ -9,6 +9,7 @@
  * Copilot runs own nothing; they can die at any point and the job goes on.
  */
 import path from 'node:path';
+import { capabilities } from './capabilities.js';
 import { gate } from './gate.js';
 import { Jobs } from './jobs.js';
 import { clip, redact } from './redact.js';
@@ -99,36 +100,41 @@ export class Watcher {
       this.audit('triage-failed', { chat: chat.id, message: message.id, why: verdict.why });
       return this.say(chat, 'I could not work out what you need. Please say it again in one or two plain sentences.', message.id);
     }
+    if (verdict.unmatched) {
+      this.audit('no-capability', { chat: chat.id, message: message.id, summary: verdict.summary });
+      return this.say(chat, `That is about the ${chat.project} project, but it is not something I can do yet. Say "help" to see what I can help with.`, message.id);
+    }
     if (!verdict.projectRelated) {
       this.audit('off-topic', { chat: chat.id, message: message.id, summary: verdict.summary });
-      if (this.cfg.offTopic === 'decline') await this.say(chat, `I only help with the ${chat.project} project: its code, tickets, builds and incidents.`, message.id);
+      if (this.cfg.offTopic === 'decline') await this.say(chat, `Sorry, I can't help with that one. I can only help with work on the ${chat.project} project: its code, tickets, builds and incidents.`, message.id);
       return;
     }
     const route = verdict.route;
     if (route.allowedSenders?.length && !route.allowedSenders.includes(message.from)) {
       this.audit('sender-refused', { chat: chat.id, message: message.id, route: route.id, from: message.from });
-      return this.say(chat, `${message.from}, you are not on the list of people who can start "${route.id}" work here. Ask a project owner to start it or add you.`, message.id);
+      return this.say(chat, `Sorry ${message.from}, you are not on the list of people who can start that kind of work here. Ask a project owner to start it or add you.`, message.id);
     }
     if (route.requiresTicket && !verdict.ticket) {
       return this.say(chat, `Which ticket is this for? Send the request again with the ticket id in it.`, message.id);
     }
     const { job, created } = this.jobs.create({ chat, message, route, ticket: verdict.ticket, text: decision.text, now: this.iso() });
     if (!created) return;
-    this.audit('queued', { job: job.id, route: route.id, ticket: job.ticket, from: message.from, summary: verdict.summary });
+    this.audit('queued', { job: job.id, route: route.id, agent: route.agent ?? null, discovered: Boolean(route.discovered), ticket: job.ticket, from: message.from, summary: verdict.summary });
     if (!route.quiet) {
       const held = this.holder(job);
-      await this.say(chat, `${job.id}: picked up as "${route.id}"${job.ticket ? ` for ${job.ticket}` : ''}.${held ? ` It waits behind ${held.id}, which is using this project.` : ''} I will report back here.`, message.id);
+      // People in the chat need not know which agent or skill does the work.
+      await this.say(chat, `${job.id}: I'm on it${job.ticket ? ` (${job.ticket})` : ''}.${held ? ` It waits behind ${held.id}, which is using this project.` : ''} I will report back here.`, message.id);
     }
   }
 
   async command(chat, message, { name, arg }) {
     if (name === 'help') {
-      const kinds = this.cfg.routes.map((route) => `${route.id}: ${route.description}`).join('\n');
-      return this.say(chat, `I answer questions about the ${chat.project} project and can start:\n${kinds}\nAlso: "status", "cancel J-xxxxxx".`, message.id);
+      const kinds = capabilities(this.cfg, chat.project).map((route) => `- ${route.label ?? route.description}`).join('\n');
+      return this.say(chat, `I help with the ${chat.project} project. Just say what you need in your own words. I can:\n${kinds}\nAlso: "status", "cancel J-xxxxxx".`, message.id);
     }
     if (name === 'status') {
       const open = this.jobs.list.filter((job) => job.chatId === chat.id && ['queued', 'running', 'awaiting_input'].includes(job.status));
-      const lines = open.map((job) => `${job.id} ${job.routeId}${job.ticket ? ` ${job.ticket}` : ''}: ${job.status.replace('_', ' ')} (asked by ${job.requester})`);
+      const lines = open.map((job) => `${job.id} ${job.ticket ?? `"${clip(job.turns[0]?.text ?? '', 60)}"`}: ${job.status.replace('_', ' ')} (asked by ${job.requester})`);
       return this.say(chat, lines.length ? lines.join('\n') : 'Nothing is running or queued for this chat.', message.id);
     }
     const job = arg ? this.jobs.get(arg) : null;
@@ -152,7 +158,7 @@ export class Watcher {
   }
 
   routeOf(job) {
-    return this.cfg.routes.find((route) => route.id === job.routeId) ?? null;
+    return capabilities(this.cfg, job.project).find((route) => route.id === job.routeId) ?? null;
   }
 
   startQueued() {
@@ -175,7 +181,7 @@ export class Watcher {
 
   async runJob(job, signal) {
     const route = this.routeOf(job);
-    if (!route) return this.finish(job, 'failed', `The kind of work "${job.routeId}" is no longer configured.`);
+    if (!route) return this.finish(job, 'failed', 'What this job needs is no longer available here. Ask a project owner.');
     for (;;) {
       if (this.now() - new Date(job.createdAt) > this.cfg.limits.jobMinutes * 60_000) {
         return this.finish(job, 'failed', `Stopped: the job passed its ${this.cfg.limits.jobMinutes} minute limit. Work done so far is kept on disk.`);

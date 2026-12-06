@@ -25,7 +25,8 @@ export function normalise(raw, baseDir = process.cwd()) {
   const cfg = {
     botName: raw.botName ?? 'AutoDev',
     triggers: raw.triggers ?? [],
-    offTopic: raw.offTopic ?? 'silent',
+    // A message to the bot that is not about the project gets one polite line by default.
+    offTopic: raw.offTopic ?? 'decline',
     answersNeedMention: raw.answersNeedMention ?? false,
     personApproval: raw.personApproval ?? false,
     pollSeconds: raw.pollSeconds ?? 30,
@@ -33,7 +34,9 @@ export function normalise(raw, baseDir = process.cwd()) {
     promptsDir: at(raw.promptsDir ?? path.join('..', 'prompts')),
     limits: { ...LIMITS, ...raw.limits },
     transport: { type: 'file', ...raw.transport },
-    copilot: { command: ['copilot'], baseArgs: [], promptFlag: '-p', promptVia: 'arg', model: null, triageAgent: null, ...raw.copilot },
+    copilot: { command: ['copilot'], baseArgs: [], promptFlag: '-p', promptVia: 'arg', model: null, triageAgent: 'teams-watcher', ...raw.copilot },
+    // Custom agents found on disk are offered as read-only work. Work that changes things needs a route.
+    discovery: { enabled: true, dirs: [], exclude: [], userAgents: true, args: [], ...raw.discovery },
     chats: raw.chats ?? [],
     projects: raw.projects ?? {},
     routes: raw.routes ?? [],
@@ -47,7 +50,9 @@ export function normalise(raw, baseDir = process.cwd()) {
   if (cfg.transport.type === 'copilot-skill' && !cfg.transport.skill) problems.push('transport.skill must name the Teams skill for the copilot-skill transport.');
   if (!['arg', 'file'].includes(cfg.copilot.promptVia)) problems.push('copilot.promptVia must be "arg" or "file".');
   if (!cfg.chats.length) problems.push('chats: list at least one chat to watch.');
-  if (!cfg.routes.length) problems.push('routes: list at least one kind of work.');
+  if (!cfg.routes.length && !cfg.discovery.enabled) problems.push('routes: list at least one kind of work, or leave discovery on.');
+  cfg.discovery.dirs = (cfg.discovery.dirs ?? []).map(at);
+  if (!Array.isArray(cfg.discovery.exclude) || !Array.isArray(cfg.discovery.args)) problems.push('discovery.exclude and discovery.args must be lists.');
 
   const routeIds = new Set();
   for (const route of cfg.routes) {

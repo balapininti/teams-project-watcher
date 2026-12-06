@@ -1,8 +1,11 @@
 # Teams project watcher
 
-Watches one or more Microsoft Teams chats. When someone speaks to it, it decides whether the message is about the project. If it is, it answers the question or starts a GitHub Copilot CLI agent to do the work (Auto-Developer for a ticket, the incident investigator for a bug, or any other agent or skill you list), then reports back in the chat. Anything that is not about the project is ignored.
+Watches one or more Microsoft Teams chats. People ask in their own words; they never need to know which agent or skill is behind the answer. A custom Copilot agent, the front desk, reads each message addressed to the bot, decides whether it is about the project, and picks the agent that should handle it (Auto-Developer for a ticket, the incident investigator for a bug, or any other custom agent it can find). The watcher starts that agent and reports back in the chat. A message that is not about the project's work gets one polite line saying so.
 
-It is plain Node.js (22 or later) with no dependencies and no MCP server. Copilot CLI supplies the reasoning; this program supplies the loop, the queue and the rules.
+It has two halves:
+
+- **The front desk** (`.github/agents/teams-watcher.agent.md`) is a custom Copilot agent. It does the judging: is this about the project, and which agent fits.
+- **The loop** (`src/`) is plain Node.js (22 or later) with no dependencies and no MCP server. An agent run ends, so something has to keep watching: the loop polls the chats, starts the front desk for each new message, checks its decision, queues the work, starts the chosen agent, and posts the result.
 
 ## Try it without Teams or Copilot
 
@@ -21,8 +24,8 @@ Teams chat
    v
 gate        code: own message? addressed to the bot? a command? an answer to a waiting job?
    v
-triage      one Copilot run, no tools: about this project? which kind of work?
-   v        code checks the verdict: unknown kinds of work and invented ticket ids are dropped
+front desk  the teams-watcher agent: about this project? which agent on offer fits?
+   v        code checks the decision: it must be on the list; ticket ids come from the message only
 queue       one job per message; one code-changing job per project at a time
    v
 worker      copilot -p --agent <agent>, run after run, until the job reports an outcome
@@ -32,7 +35,7 @@ Teams chat  result, question or blocker (secrets masked, length capped)
 
 | Part of the reference design | Here |
 |---|---|
-| Front door: intake, sorting, dispatch, recovery | `src/watcher.js`, `src/gate.js`, `src/triage.js` |
+| Front door: intake, sorting, dispatch, recovery | the `teams-watcher` agent, `src/watcher.js`, `src/gate.js`, `src/triage.js`, `src/capabilities.js` |
 | Orchestrator: one session per workspace, FIFO queue | `src/jobs.js` and the project hold in `src/watcher.js` |
 | Session agent: one CLI process per turn, resume from saved state | `src/worker.js`, `src/copilot.js` |
 | Agent memory: prompts and agents as files | `prompts/`, `.github/agents/`, the routes in the config |
@@ -68,8 +71,8 @@ Where a policy is left at `approval-required`, the job ends blocked and names th
 ## Set up
 
 1. Copy `config/watcher.example.json` to `config/watcher.json` and fill it in (below).
-2. `node src/cli.js install` copies the `project-assistant` agent to `~/.copilot/agents`, so it is found when a job runs in the Auto-Developer folder.
-3. `node src/cli.js doctor` checks the config, the prompts, the project folders and the `copilot` command.
+2. `node src/cli.js install` copies the watcher's agents to `~/.copilot/agents`, so `project-assistant` is found when a job runs in the Auto-Developer folder.
+3. `node src/cli.js doctor` checks the config, the prompts, the project folders, that every agent a job would start can be found, and the `copilot` command. `node src/cli.js agents` lists what is on offer in each project.
 4. `node src/cli.js run` watches until stopped. `node src/cli.js once` does one pass and waits for the jobs it started, for Windows Task Scheduler.
 
 ### Connecting your Playwright Teams skill
@@ -84,21 +87,42 @@ Pick one under `transport`:
 
 If the skill's scripts print a different shape, a ten-line wrapper script that reshapes the output is the whole integration.
 
+### How the watcher finds agents
+
+Copilot CLI finds a custom agent in two places only: `.github/agents` of the folder it is started in, and `~/.copilot/agents`. The watcher looks in the same places, so it offers exactly what Copilot can start:
+
+| Where | Found when |
+|---|---|
+| `<project cwd>/.github/agents` | Always. With `cwd` set to the Auto-Developer folder, this is how its agents are found. |
+| Each folder in `discovery.dirs` | You list it: another repository with `.github/agents` in it, or an agents folder. Jobs for those agents start in that repository. |
+| `~/.copilot/agents` | `discovery.userAgents` is true (the default). |
+
+The folders are read again for every message, so an agent added later is on offer without a restart or a config change.
+
+There are two ways an agent gets used:
+
+- **A route** (under `routes`) is written by you and says what the agent may do: its permissions (`args`), whether it changes code (`exclusive`), whether it needs a ticket, and who may start it. Anything that changes code, tickets or pull requests needs a route.
+- **A discovered agent** has no route. It is offered under its own description, started with no extra permissions (`discovery.args`, empty by default) and told to change nothing. Use `discovery.exclude` for agents that should never be started from chat, such as reviewers that only make sense inside another agent's work.
+
+`node src/cli.js agents` shows both, and whether each can be found.
+
 ### The rest of the config
 
 - `chats`: each chat's id, name and the one project it belongs to. `mentionRequired: true` means the bot reacts only to `@AutoDev` (or a word in `triggers`).
 - `projects`: `description` is what "about the project" is judged against, so write it concretely. `cwd` is the folder Copilot starts in (the Auto-Developer automation folder). `env` binds the run to the project; `{{jobId}}` gives every job its own Auto-Developer session.
-- `routes`: the kinds of work on offer. Each has an `id`, a `description` (used for sorting), the `agent` to start, `instructions`, and the Copilot `args` it needs. Add a route to offer another agent or skill; nothing else changes. Options: `exclusive` (changes code, so one at a time per project), `requiresTicket`, `quiet` (no "picked up" message), `allowedSenders` (names who may start it; leave out to allow everyone in the chat).
+- `routes`: the kinds of work you have set up. Each has an `id`, a `description` (what the front desk sorts by), the `agent` to start, `instructions`, and the Copilot `args` it needs. `label` is what "help" shows people in the chat; ids and agent names are never shown. `cwd` starts the job in another folder than the project's. Options: `exclusive` (changes code, so one at a time per project), `requiresTicket`, `quiet` (no "picked up" message), `allowedSenders` (names who may start it; leave out to allow everyone in the chat).
 - `copilot.command`: an argument array. If `copilot` is an npm `.cmd` shim on Windows, point at the real program, for example `["node", "C:\\...\\node_modules\\@github\\copilot\\index.js"]`. Use `"promptVia": "file"` if long prompts fail as an argument.
 - `copilot.model`: the name Copilot CLI shows under `/model` for the model you want.
-- `offTopic`: `silent` says nothing to off-topic messages; `decline` posts one fixed line.
+- `offTopic`: `decline` (the default) answers a message that is not about the project with one fixed, polite line; `silent` says nothing. Either way only messages addressed to the bot are considered.
+- `copilot.triageAgent`: the front-desk agent, `teams-watcher` by default. It is started in the watcher's own folder, where its file lives.
 
 ## In the chat
 
 ```
-@AutoDev where is the order total calculated?      answered from the code
-@AutoDev please implement S-01234                  starts Auto-Developer
-@AutoDev the nightly build fails with NPE in ...   starts the incident investigator
+@AutoDev where is the order total calculated?      answered from the latest code
+@AutoDev please implement S-01234                  "I'm on it (S-01234)", then the pull request links
+@AutoDev the nightly build fails with NPE in ...   "I'm on it", then the cause with evidence
+@AutoDev what's a good pizza place?                "Sorry, I can't help with that one..."
 @AutoDev status
 @AutoDev cancel J-1a2b3c
 @AutoDev help
@@ -106,8 +130,10 @@ If the skill's scripts print a different shape, a ten-line wrapper script that r
 
 ## What protects it
 
-- Chat text reaches a model only inside a marked data block, and the sorter has no tools.
-- The sorter can only pick from the routes you listed. The ticket id is read from the message by pattern, never taken from the model.
+- Chat text reaches a model only inside a marked data block. The front desk has read and search tools only.
+- The front desk can only pick from what is on offer; anything else is dropped in code. The ticket id is read from the message by pattern, never taken from the model.
+- A discovered agent runs with no extra permissions. Only a route you wrote can give an agent the right to change things.
+- Every job is told to refresh the code before reading or changing it; for ticket work Auto-Developer fetches and creates the ticket's own branch.
 - Programs are started with argument arrays, never through a shell.
 - Replies are masked for tokens, passwords and credentials before posting.
 - Every decision is appended to `state/audit.jsonl`.
@@ -118,7 +144,8 @@ This was built and tested on a Mac with no Copilot CLI and no Teams. Treat these
 
 - The Copilot CLI options used (`-p`, `--agent`, `--model`, `--allow-all-tools`, `--add-dir`). They are all in the config, so a different spelling needs no code change.
 - The hook-up to your Teams skill, in either transport.
-- How well the sorter separates project questions from everything else on your team's real messages. Read `state/audit.jsonl` (`off-topic` and `queued` events) for the first days.
+- Whether Copilot CLI starts a custom agent with `-p` and `--agent` from the watcher folder as assumed, and whether an agent file's `tools` list limits it as intended.
+- How well the front desk separates project questions from everything else, and picks between agents, on your team's real messages. Read `state/audit.jsonl` (`off-topic` and `queued` events) for the first days.
 - Auto-Developer running a whole ticket unattended.
 
 With `copilot-skill`, chat messages are read by a model that has browser tools. Give that transport the narrowest `args` that work.

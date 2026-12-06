@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { capabilities, locateAgent } from './capabilities.js';
 import { loadConfig } from './config.js';
 import { createCopilot, spawnCollect } from './copilot.js';
 import { Jobs } from './jobs.js';
@@ -82,12 +83,31 @@ async function main() {
         checks.push({ check: `prompt ${name}`, ok: fs.existsSync(file), detail: file });
       }
       for (const [id, project] of Object.entries(cfg.projects)) checks.push({ check: `project ${id} folder`, ok: fs.existsSync(project.cwd), detail: project.cwd });
+      // Every kind of work must name an agent Copilot can find from the folder the job starts in.
+      const frontDesk = path.join(root, '.github', 'agents', `${cfg.copilot.triageAgent}.agent.md`);
+      if (cfg.copilot.triageAgent) checks.push({ check: 'front-desk agent', ok: fs.existsSync(frontDesk) || Boolean(cfg.copilot.triageCwd), detail: frontDesk });
+      for (const id of Object.keys(cfg.projects)) {
+        for (const route of capabilities(cfg, id)) {
+          const found = locateAgent(cfg, id, route);
+          checks.push({ check: `${id}: ${route.discovered ? 'discovered agent' : 'route'} ${route.id}`, ok: found !== null, detail: found ?? `agent "${route.agent}" is not in ${path.join(route.cwd ?? cfg.projects[id].cwd, '.github', 'agents')} or ~/.copilot/agents` });
+        }
+      }
       const [file, ...rest] = cfg.copilot.command;
       const version = await spawnCollect(file, [...rest, '--version'], { timeoutMs: 20_000 });
       checks.push({ check: 'copilot command', ok: version.code === 0, detail: version.code === 0 ? version.stdout.trim().split('\n')[0] : `could not run ${cfg.copilot.command.join(' ')}: ${version.stderr.trim().slice(-200)}` });
     }
     console.log(JSON.stringify({ ok: checks.every((entry) => entry.ok), checks }, null, 2));
     process.exitCode = checks.every((entry) => entry.ok) ? 0 : 2;
+    return;
+  }
+
+  if (command === 'agents') {
+    const cfg = loadConfig(configPath);
+    const projects = Object.fromEntries(Object.keys(cfg.projects).map((id) => [id, capabilities(cfg, id).map((route) => ({
+      id: route.id, agent: route.agent ?? null, source: route.discovered ? 'discovered' : 'route', startsIn: route.cwd ?? cfg.projects[id].cwd,
+      mayChangeThings: !route.discovered, found: locateAgent(cfg, id, route) !== null, description: route.description,
+    }))]));
+    console.log(JSON.stringify({ ok: true, projects }, null, 2));
     return;
   }
 
@@ -119,9 +139,10 @@ async function main() {
   run       watch the chats until stopped
   once      one pass, then wait for the jobs it started (for Task Scheduler)
   status    jobs and their states, as JSON
-  doctor    check the config, prompts, project folders and the copilot command
+  doctor    check the config, prompts, project folders, every agent a job would start, and the copilot command
+  agents    what is on offer in each project: the routes, and the agents found on disk
   say       file transport only: --text "<message>" [--from <name>] [--chat <id>]
-  install   copy the project-assistant agent to ~/.copilot/agents`);
+  install   copy the watcher's agents to ~/.copilot/agents`);
 }
 
 main().catch((error) => {

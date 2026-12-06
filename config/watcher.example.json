@@ -1,7 +1,7 @@
 {
   "botName": "AutoDev",
   "triggers": ["autodev bot"],
-  "offTopic": "silent",
+  "offTopic": "decline",
   "personApproval": false,
   "pollSeconds": 30,
   "stateDir": "../state",
@@ -10,6 +10,14 @@
     "type": "command",
     "read": ["node", "C:\\DevWorkspace\\skills\\teams\\scripts\\read-chat.mjs", "--chat", "{chatName}", "--since", "{since}", "--json"],
     "post": ["node", "C:\\DevWorkspace\\skills\\teams\\scripts\\post-message.mjs", "--chat", "{chatName}"]
+  },
+
+  "discovery": {
+    "enabled": true,
+    "dirs": [],
+    "exclude": ["front-door", "plan-reviewer", "code-reviewer", "test-validator", "project-onboarder"],
+    "userAgents": true,
+    "args": []
   },
 
   "copilot": {
@@ -41,6 +49,7 @@
     {
       "id": "question",
       "description": "A question about the project that reading code, guidelines, tickets or recorded state can answer. Nothing is changed.",
+      "label": "answer questions about the project from its code, guidelines and tickets",
       "agent": "project-assistant",
       "quiet": true,
       "instructions": "Answer the question in the conversation below, following your agent instructions. Read only; change nothing."
@@ -48,18 +57,20 @@
     {
       "id": "ticket",
       "description": "Implement an Agility story or defect, named by its id, through to reviewed pull requests.",
+      "label": "implement a story or defect through to reviewed pull requests (say the ticket id)",
       "agent": "auto-developer",
       "exclusive": true,
       "requiresTicket": true,
       "args": ["--allow-all-tools", "--add-dir", "C:\\DevWorkspace\\projects"],
-      "instructions": "Take ticket {{ticket}} from Agility to pull requests, following your agent instructions exactly. Begin with `autodev next --story {{ticket}}` and do the step it gives. Where a step's actor is `user` because a fact is missing or a working tree needs a person's attention, end with NEEDS_INPUT and show the `why` and `details`."
+      "instructions": "Take ticket {{ticket}} from Agility to pull requests, following your agent instructions exactly. Begin with `autodev next --story {{ticket}}` and do the step it gives. `autodev repo prepare` fetches the latest code and creates this ticket's own branch from the release branch; never work on a branch left over from another ticket. Where a step's actor is `user` because a fact is missing or a working tree needs a person's attention, end with NEEDS_INPUT and show the `why` and `details`."
     },
     {
       "id": "debug",
       "description": "Investigate a bug, error, failing build or production incident and report the root cause with evidence. No code is changed.",
+      "label": "investigate a bug, failing build or incident and report the cause",
       "agent": "incident-investigator",
       "args": ["--allow-all-tools"],
-      "instructions": "Investigate the problem described in the conversation below, following your agent instructions. Label what is verified and what is a hypothesis. Do not change code; if a fix is needed, say which ticket should carry it."
+      "instructions": "First run `autodev repo refresh` so you read the latest code. Then investigate the problem described in the conversation below, following your agent instructions. Label what is verified and what is a hypothesis. Do not change code; if a fix is needed, say which ticket should carry it."
     }
   ]
 }
