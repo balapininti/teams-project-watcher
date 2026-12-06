@@ -1,0 +1,65 @@
+{
+  "botName": "AutoDev",
+  "triggers": ["autodev bot"],
+  "offTopic": "silent",
+  "personApproval": false,
+  "pollSeconds": 30,
+  "stateDir": "../state",
+
+  "transport": {
+    "type": "command",
+    "read": ["node", "C:\\DevWorkspace\\skills\\teams\\scripts\\read-chat.mjs", "--chat", "{chatName}", "--since", "{since}", "--json"],
+    "post": ["node", "C:\\DevWorkspace\\skills\\teams\\scripts\\post-message.mjs", "--chat", "{chatName}"]
+  },
+
+  "copilot": {
+    "command": ["copilot"],
+    "model": "claude-fable-5.2",
+    "baseArgs": [],
+    "promptVia": "arg"
+  },
+
+  "chats": [
+    { "id": "19:replace-with-chat-id@thread.v2", "name": "Orders dev team", "project": "orders", "mentionRequired": true }
+  ],
+
+  "projects": {
+    "orders": {
+      "description": "The Orders platform: the order-api and order-ui repositories, their Java/Spring services, Angular screens, DB2 schema ORDERS, Agility stories and defects on the Orders board, builds, releases and production incidents.",
+      "cwd": "C:\\DevWorkspace\\automation",
+      "ticketPattern": "\\b[SD]-\\d{4,6}\\b",
+      "env": {
+        "AUTODEV_WORKSPACE": "C:\\DevWorkspace",
+        "AUTODEV_HOME": "C:\\DevWorkspace\\automation",
+        "AUTODEV_PROJECT": "orders",
+        "AUTODEV_SESSION_ID": "watcher-{{jobId}}"
+      }
+    }
+  },
+
+  "routes": [
+    {
+      "id": "question",
+      "description": "A question about the project that reading code, guidelines, tickets or recorded state can answer. Nothing is changed.",
+      "agent": "project-assistant",
+      "quiet": true,
+      "instructions": "Answer the question in the conversation below, following your agent instructions. Read only; change nothing."
+    },
+    {
+      "id": "ticket",
+      "description": "Implement an Agility story or defect, named by its id, through to reviewed pull requests.",
+      "agent": "auto-developer",
+      "exclusive": true,
+      "requiresTicket": true,
+      "args": ["--allow-all-tools", "--add-dir", "C:\\DevWorkspace\\projects"],
+      "instructions": "Take ticket {{ticket}} from Agility to pull requests, following your agent instructions exactly. Begin with `autodev next --story {{ticket}}` and do the step it gives. Where a step's actor is `user` because a fact is missing or a working tree needs a person's attention, end with NEEDS_INPUT and show the `why` and `details`."
+    },
+    {
+      "id": "debug",
+      "description": "Investigate a bug, error, failing build or production incident and report the root cause with evidence. No code is changed.",
+      "agent": "incident-investigator",
+      "args": ["--allow-all-tools"],
+      "instructions": "Investigate the problem described in the conversation below, following your agent instructions. Label what is verified and what is a hypothesis. Do not change code; if a fix is needed, say which ticket should carry it."
+    }
+  ]
+}

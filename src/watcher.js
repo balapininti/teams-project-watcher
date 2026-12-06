@@ -1,0 +1,224 @@
+/**
+ * The watch loop. One pass: read each chat, pass every new message through
+ * the gate, sort requests, queue work, then start whatever may run.
+ *
+ * Ownership, as in the design this follows:
+ *   checkpoints.json  which messages have been handled      (this file)
+ *   jobs.json         every job and its state               (jobs.js)
+ *   audit.jsonl       what was decided and why              (append only)
+ * Copilot runs own nothing; they can die at any point and the job goes on.
+ */
+import path from 'node:path';
+import { gate } from './gate.js';
+import { Jobs } from './jobs.js';
+import { clip, redact } from './redact.js';
+import { appendLine, readJson, writeJson } from './store.js';
+import { triage } from './triage.js';
+import { runTurn } from './worker.js';
+
+const SEEN = 500;
+
+export class Watcher {
+  constructor({ cfg, transport, runCopilot, now = () => new Date(), log = () => {} }) {
+    Object.assign(this, { cfg, transport, runCopilot, now, log });
+    this.jobs = new Jobs(cfg.stateDir);
+    this.checkpointFile = path.join(cfg.stateDir, 'checkpoints.json');
+    this.checkpoints = readJson(this.checkpointFile, {});
+    this.active = new Map(); // job id -> { promise, abort }
+    for (const job of this.jobs.recover(this.iso())) this.audit('recovered', { job: job.id });
+  }
+
+  iso() {
+    return this.now().toISOString();
+  }
+
+  audit(event, data = {}) {
+    appendLine(path.join(this.cfg.stateDir, 'audit.jsonl'), { at: this.iso(), event, ...data });
+    this.log(`${event} ${JSON.stringify(data)}`);
+  }
+
+  chatOf(job) {
+    return this.cfg.chats.find((chat) => chat.id === job.chatId);
+  }
+
+  async say(chat, text, replyTo) {
+    const body = `${this.cfg.replyPrefix} ${clip(redact(text), this.cfg.limits.replyChars)}`;
+    try {
+      await this.transport.post(chat, body, { replyTo });
+    } catch (error) {
+      this.audit('post-failed', { chat: chat.id, error: String(error.message) });
+    }
+  }
+
+  async pass() {
+    for (const chat of this.cfg.chats) await this.pollChat(chat);
+    await this.expire();
+    this.startQueued();
+  }
+
+  async pollChat(chat) {
+    // A chat seen for the first time starts from now: history is never answered.
+    const mark = this.checkpoints[chat.id] ?? (this.checkpoints[chat.id] = { since: this.iso(), seen: [] });
+    let messages;
+    try {
+      messages = await this.transport.read(chat, mark.since);
+    } catch (error) {
+      this.audit('read-failed', { chat: chat.id, error: String(error.message) });
+      return;
+    }
+    const fresh = messages
+      .filter((message) => message?.id && !mark.seen.includes(message.id) && (!message.at || message.at >= mark.since))
+      .sort((a, b) => String(a.at).localeCompare(String(b.at)));
+    for (const message of fresh) {
+      try {
+        await this.handle(chat, message);
+      } catch (error) {
+        this.audit('handle-failed', { chat: chat.id, message: message.id, error: String(error.message) });
+      }
+      // Checkpoint after each message, so a crash repeats at most one.
+      mark.seen = [...mark.seen, message.id].slice(-SEEN);
+      if (message.at && message.at > mark.since) mark.since = message.at;
+      writeJson(this.checkpointFile, this.checkpoints);
+    }
+  }
+
+  async handle(chat, message) {
+    const decision = gate(message, chat, this.cfg, this.jobs.list);
+    if (decision.kind === 'ignore') return;
+    if (decision.kind === 'command') return this.command(chat, message, decision);
+    if (decision.kind === 'answer') {
+      const job = decision.job;
+      job.turns.push({ role: 'requester', from: message.from, text: decision.text, at: message.at ?? this.iso() });
+      this.jobs.update(job, { status: 'queued', inputDeadline: null }, this.iso());
+      this.audit('answered', { job: job.id, by: message.from });
+      return;
+    }
+
+    const verdict = await triage({ cfg: this.cfg, runCopilot: this.runCopilot, chat, message, text: decision.text });
+    if (!verdict.ok) {
+      this.audit('triage-failed', { chat: chat.id, message: message.id, why: verdict.why });
+      return this.say(chat, 'I could not work out what you need. Please say it again in one or two plain sentences.', message.id);
+    }
+    if (!verdict.projectRelated) {
+      this.audit('off-topic', { chat: chat.id, message: message.id, summary: verdict.summary });
+      if (this.cfg.offTopic === 'decline') await this.say(chat, `I only help with the ${chat.project} project: its code, tickets, builds and incidents.`, message.id);
+      return;
+    }
+    const route = verdict.route;
+    if (route.allowedSenders?.length && !route.allowedSenders.includes(message.from)) {
+      this.audit('sender-refused', { chat: chat.id, message: message.id, route: route.id, from: message.from });
+      return this.say(chat, `${message.from}, you are not on the list of people who can start "${route.id}" work here. Ask a project owner to start it or add you.`, message.id);
+    }
+    if (route.requiresTicket && !verdict.ticket) {
+      return this.say(chat, `Which ticket is this for? Send the request again with the ticket id in it.`, message.id);
+    }
+    const { job, created } = this.jobs.create({ chat, message, route, ticket: verdict.ticket, text: decision.text, now: this.iso() });
+    if (!created) return;
+    this.audit('queued', { job: job.id, route: route.id, ticket: job.ticket, from: message.from, summary: verdict.summary });
+    if (!route.quiet) {
+      const held = this.holder(job);
+      await this.say(chat, `${job.id}: picked up as "${route.id}"${job.ticket ? ` for ${job.ticket}` : ''}.${held ? ` It waits behind ${held.id}, which is using this project.` : ''} I will report back here.`, message.id);
+    }
+  }
+
+  async command(chat, message, { name, arg }) {
+    if (name === 'help') {
+      const kinds = this.cfg.routes.map((route) => `${route.id}: ${route.description}`).join('\n');
+      return this.say(chat, `I answer questions about the ${chat.project} project and can start:\n${kinds}\nAlso: "status", "cancel J-xxxxxx".`, message.id);
+    }
+    if (name === 'status') {
+      const open = this.jobs.list.filter((job) => job.chatId === chat.id && ['queued', 'running', 'awaiting_input'].includes(job.status));
+      const lines = open.map((job) => `${job.id} ${job.routeId}${job.ticket ? ` ${job.ticket}` : ''}: ${job.status.replace('_', ' ')} (asked by ${job.requester})`);
+      return this.say(chat, lines.length ? lines.join('\n') : 'Nothing is running or queued for this chat.', message.id);
+    }
+    const job = arg ? this.jobs.get(arg) : null;
+    if (!job || job.chatId !== chat.id) return this.say(chat, 'Say which job to cancel, for example "cancel J-1a2b3c". "status" lists them.', message.id);
+    if (!['queued', 'running', 'awaiting_input'].includes(job.status)) return this.say(chat, `${job.id} is already ${job.status}.`, message.id);
+    this.audit('cancelled', { job: job.id, by: message.from });
+    const running = this.active.get(job.id);
+    if (running) running.abort.abort(); // the run loop records the state and reports
+    else {
+      this.jobs.update(job, { status: 'cancelled', result: `Cancelled by ${message.from}.` }, this.iso());
+      await this.say(chat, `${job.id}: cancelled. Work already on disk is left as it is.`, message.id);
+    }
+  }
+
+  /** The other job that holds this job's project, when both change things. */
+  holder(job) {
+    const route = this.routeOf(job);
+    if (!route?.exclusive) return null;
+    return this.jobs.list.find((other) => other !== job && other.project === job.project && this.routeOf(other)?.exclusive
+      && (other.status === 'running' || other.status === 'awaiting_input' || (other.status === 'queued' && other.started))) ?? null;
+  }
+
+  routeOf(job) {
+    return this.cfg.routes.find((route) => route.id === job.routeId) ?? null;
+  }
+
+  startQueued() {
+    for (const job of this.jobs.list) {
+      if (this.active.size >= this.cfg.limits.maxConcurrent) return;
+      if (job.status !== 'queued' || this.active.has(job.id)) continue;
+      // A job that already started keeps its hold on the project; a new one waits its turn.
+      if (!job.started && this.holder(job)) continue;
+      const abort = new AbortController();
+      this.jobs.update(job, { status: 'running', started: true }, this.iso());
+      const promise = this.runJob(job, abort.signal)
+        .catch((error) => this.finish(job, 'failed', `Stopped on an internal error: ${error.message}`))
+        .finally(() => {
+          this.active.delete(job.id);
+          this.startQueued();
+        });
+      this.active.set(job.id, { promise, abort });
+    }
+  }
+
+  async runJob(job, signal) {
+    const route = this.routeOf(job);
+    if (!route) return this.finish(job, 'failed', `The kind of work "${job.routeId}" is no longer configured.`);
+    for (;;) {
+      if (this.now() - new Date(job.createdAt) > this.cfg.limits.jobMinutes * 60_000) {
+        return this.finish(job, 'failed', `Stopped: the job passed its ${this.cfg.limits.jobMinutes} minute limit. Work done so far is kept on disk.`);
+      }
+      this.audit('turn', { job: job.id, route: route.id, reprompts: job.reprompts });
+      const turn = await runTurn({ cfg: this.cfg, runCopilot: this.runCopilot, job, route, signal });
+      if (turn.status === 'again') {
+        job.turns.push({ role: 'system', text: turn.message, at: this.iso() });
+        this.jobs.update(job, { reprompts: job.reprompts + 1 }, this.iso());
+        continue;
+      }
+      if (turn.status === 'awaiting_input') {
+        job.turns.push({ role: 'agent', kind: 'a question to the chat', text: turn.message, at: this.iso() });
+        const deadline = new Date(this.now().getTime() + this.cfg.limits.inputMinutes * 60_000).toISOString();
+        this.jobs.update(job, { status: 'awaiting_input', reprompts: 0, inputDeadline: deadline }, this.iso());
+        this.audit('needs-input', { job: job.id });
+        return this.say(this.chatOf(job), `${job.id} needs ${job.requester}:\n${turn.message}`, job.messageId);
+      }
+      return this.finish(job, turn.status, turn.message);
+    }
+  }
+
+  async finish(job, status, message) {
+    job.turns.push({ role: 'agent', kind: status, text: message, at: this.iso() });
+    this.jobs.update(job, { status, result: message, inputDeadline: null }, this.iso());
+    this.audit('finished', { job: job.id, status });
+    const label = { done: 'done', blocked: 'blocked', failed: 'failed', cancelled: 'cancelled' }[status] ?? status;
+    const chat = this.chatOf(job);
+    if (chat) await this.say(chat, this.routeOf(job)?.quiet && status === 'done' ? message : `${job.id} ${label}:\n${message}`, job.messageId);
+  }
+
+  /** A question nobody answered closes the job and frees the project. */
+  async expire() {
+    const nowIso = this.iso();
+    for (const job of this.jobs.list) {
+      if (job.status === 'awaiting_input' && job.inputDeadline && job.inputDeadline < nowIso) {
+        await this.finish(job, 'blocked', `No answer in ${this.cfg.limits.inputMinutes} minutes, so I stopped waiting. Send the request again to pick it up; work on disk is kept.`);
+      }
+    }
+  }
+
+  /** Waits until every running job has stopped or is waiting on a person. */
+  async drain() {
+    while (this.active.size) await Promise.race([...this.active.values()].map((entry) => entry.promise));
+  }
+}
