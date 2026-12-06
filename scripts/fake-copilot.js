@@ -12,7 +12,7 @@ if (prompt.startsWith('# Sort one chat message')) {
   console.log(answered
     ? 'Implemented and reviewed.\n[[WATCHER:DONE]]\nPull request opened: https://bitbucket.example/pr/42. Tests and both reviews passed.'
     : 'Plan written and evaluated.\n[[WATCHER:NEEDS_INPUT]]\nS-01234 names no release branch. Which release branch should the change start from?');
-} else if (/Investigate the problem/.test(prompt)) {
+} else if (/investigate the problem/i.test(prompt)) {
   console.log('[[WATCHER:DONE]]\nRoot cause (verified): OrderService.total reads a null discount. Evidence: stack trace in build 118. A defect ticket should carry the fix.');
 } else {
   console.log('[[WATCHER:DONE]]\nOrders are priced in OrderService.total (order-api/src/main/java/.../OrderService.java).');
