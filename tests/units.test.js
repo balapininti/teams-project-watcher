@@ -6,7 +6,7 @@ import { parseMessages } from '../src/transport/copilot-skill.js';
 import { findTicket, parseVerdict } from '../src/triage.js';
 import { parseOutcome } from '../src/worker.js';
 
-const cfg = { botName: 'AutoDev', triggers: ['dev bot'], replyPrefix: '[AutoDev]', answersNeedMention: false };
+const cfg = { botName: 'AutoDev', triggers: ['dev bot'], replyPrefix: '[AutoDev]', answersNeedMention: false, owners: ['Bala'], takeover: { pauseOnOwnerMessage: true, pauseCommand: 'pause', resumeCommand: 'resume' } };
 const chat = { id: 'c1', mentionRequired: true };
 const msg = (text, from = 'Sam') => ({ id: 'm', from, text });
 
@@ -57,4 +57,25 @@ test('parseMessages reads the last block and drops malformed entries', () => {
 test('redact masks tokens, passwords and credentials in URLs', () => {
   const out = redact('Bearer abcdefghijklmnopqrstuvwxyz password=hunter2 jdbc://user:pw@host/db');
   assert.ok(!/hunter2|abcdefghijklmnop|user:pw/.test(out));
+});
+
+test('gate: the account owner typing to people takes the chat over; speaking to the bot does not', () => {
+  assert.deepEqual(gate(msg('I will look at this myself', 'Bala'), chat, cfg, []), { kind: 'takeover' });
+  assert.deepEqual(gate(msg('i am on it', 'bala'), chat, cfg, []), { kind: 'takeover' }, 'the name is matched whatever its case');
+  assert.equal(gate(msg('[AutoDev] J-1 done', 'Bala'), chat, cfg, []).kind, 'ignore', 'the watcher\'s own post, from the same account, is not the owner typing');
+  assert.equal(gate(msg('@AutoDev where is the total computed?', 'Bala'), chat, cfg, []).kind, 'request');
+  assert.equal(gate(msg('I will look at this myself', 'Sam'), chat, cfg, []).kind, 'ignore');
+  assert.equal(gate(msg('hello team', 'Bala'), chat, { ...cfg, takeover: { ...cfg.takeover, pauseOnOwnerMessage: false } }, []).kind, 'ignore');
+});
+
+test('gate: pause and resume must name the bot; while paused only resume gets through', () => {
+  assert.deepEqual(gate(msg('@AutoDev pause', 'Bala'), chat, cfg, []), { kind: 'command', name: 'pause', arg: null });
+  assert.deepEqual(gate(msg('@AutoDev resume.', 'Bala'), chat, cfg, [], true), { kind: 'command', name: 'resume', arg: null });
+  assert.deepEqual(gate(msg('resume', 'Sam'), { ...chat, mentionRequired: false }, cfg, [], true), { kind: 'ignore', why: 'paused' });
+  for (const text of ['@AutoDev why did build 12 fail?', '@AutoDev status', 'thanks', '@AutoDev please resume the deployment of S-1']) {
+    assert.deepEqual(gate(msg(text, 'Sam'), chat, cfg, [], true), { kind: 'ignore', why: 'paused' }, text);
+  }
+  assert.deepEqual(gate(msg('still looking', 'Bala'), chat, cfg, [], true), { kind: 'ignore', why: 'paused' });
+  const waiting = [{ chatId: 'c1', status: 'awaiting_input', requester: 'Sam' }];
+  assert.equal(gate(msg('release/2.15', 'Sam'), chat, cfg, waiting, true).kind, 'ignore', 'an answer is not taken while a person has the chat');
 });
