@@ -59,6 +59,7 @@ policies:
   createPR: allowed
   createDefect: allowed
   updateTicket: allowed
+  publishDocs: allowed           # documents to the wiki, through your wiki skill
   schemaChanges: prohibited      # the only other value is approval-required, which would stop the job
 monitoring:
   incidentPolicy:
@@ -142,6 +143,7 @@ There are two ways an agent gets used:
 @AutoDev where is the order total calculated?      answered from the latest code
 @AutoDev please implement S-01234                  "I'm on it (S-01234)", then the pull request links
 @AutoDev the nightly build fails with NPE in ...   "I'm on it", then the cause with evidence
+@AutoDev orders show wrong totals in production   "I'm on it", then the cause, found on the deployed version
 @AutoDev what's a good pizza place?                "Sorry, I can't help with that one..."
 @AutoDev status
 @AutoDev pause                                     (owner) go quiet in this chat
