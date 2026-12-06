@@ -29,6 +29,10 @@ export function normalise(raw, baseDir = process.cwd()) {
     offTopic: raw.offTopic ?? 'decline',
     answersNeedMention: raw.answersNeedMention ?? false,
     personApproval: raw.personApproval ?? false,
+    // The display name(s) of the Teams account the watcher posts from. When that person types in a
+    // watched chat themselves, the watcher goes quiet there until told to resume.
+    owners: raw.owners ?? (raw.owner ? [raw.owner] : []),
+    takeover: { pauseOnOwnerMessage: true, pauseCommand: 'pause', resumeCommand: 'resume', announce: true, resumeAfterMinutes: null, ...raw.takeover },
     pollSeconds: raw.pollSeconds ?? 30,
     stateDir: at(raw.stateDir ?? 'state'),
     promptsDir: at(raw.promptsDir ?? path.join('..', 'prompts')),
@@ -44,6 +48,12 @@ export function normalise(raw, baseDir = process.cwd()) {
   cfg.replyPrefix = raw.replyPrefix ?? `[${cfg.botName}]`;
   if (typeof cfg.copilot.command === 'string') cfg.copilot.command = [cfg.copilot.command];
 
+  if (!Array.isArray(cfg.owners) || cfg.owners.some((name) => typeof name !== 'string' || !name.trim())) problems.push('owners must be a list of display names.');
+  for (const key of ['pauseCommand', 'resumeCommand']) {
+    if (!/^[a-z][a-z -]{1,30}$/i.test(String(cfg.takeover[key])) || /^(status|help|cancel)$/i.test(cfg.takeover[key])) problems.push(`takeover.${key} must be a short word or phrase that is not status, help or cancel.`);
+  }
+  if (String(cfg.takeover.pauseCommand).toLowerCase() === String(cfg.takeover.resumeCommand).toLowerCase()) problems.push('takeover.pauseCommand and takeover.resumeCommand must differ.');
+  if (cfg.takeover.resumeAfterMinutes !== null && !(Number(cfg.takeover.resumeAfterMinutes) > 0)) problems.push('takeover.resumeAfterMinutes must be a number of minutes, or null to wait for the resume command.');
   if (!['silent', 'decline'].includes(cfg.offTopic)) problems.push('offTopic must be "silent" or "decline".');
   if (!['file', 'command', 'copilot-skill'].includes(cfg.transport.type)) problems.push('transport.type must be file, command or copilot-skill.');
   if (cfg.transport.type === 'command' && !(Array.isArray(cfg.transport.read) && Array.isArray(cfg.transport.post))) problems.push('transport.read and transport.post must be argument arrays for the command transport.');

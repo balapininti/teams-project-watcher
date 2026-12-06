@@ -68,6 +68,26 @@ monitoring:
 
 Where a policy is left at `approval-required`, the job ends blocked and names the setting. Merging, deploying, production changes and database writes cannot be enabled in Auto-Developer and stay off. Set `"personApproval": true` to go back to approvals given by a person at their own terminal.
 
+## When you answer yourself
+
+The watcher posts from your Teams account, because the Teams skill uses your signed-in browser. So when you type in a watched chat, your message and the watcher's come from the same person. The watcher tells them apart by the reply prefix (`[AutoDev]`): a message from you without it is you typing.
+
+Set `"owners": ["<your Teams display name>"]`. Then, per chat:
+
+| What happens | What the watcher does |
+|---|---|
+| You type a message to people in the chat (not to the bot) | Pauses that chat and posts one line saying you are answering and how to hand it back. |
+| You, or it, are asked `@AutoDev pause` by an owner | The same. |
+| Anyone writes while it is paused | Nothing: no sorting, no new work, no replies, and answers to its open questions are not taken. |
+| A job that was already running finishes | The work completes, but its reply is kept and not posted. |
+| An owner writes `@AutoDev resume` | It says it is watching again, posts the replies it kept, and gives any open question its full time again. |
+
+- Speaking to the bot (`@AutoDev where is ...`) does not pause it, so you can still use it yourself.
+- Messages sent while it was paused are not picked up afterwards; people send them again.
+- Only an owner can pause or resume. With no `owners` set, typing never pauses it, and anyone in the chat can use the two commands.
+- The pause is per chat and is saved, so it survives a restart.
+- `takeover.resumeAfterMinutes` ends a pause by itself after that long; the default, `null`, waits for the command. `pauseCommand`, `resumeCommand`, `announce` and `pauseOnOwnerMessage` are under `takeover` too.
+
 ## Set up
 
 1. Copy `config/watcher.example.json` to `config/watcher.json` and fill it in (below).
@@ -124,6 +144,8 @@ There are two ways an agent gets used:
 @AutoDev the nightly build fails with NPE in ...   "I'm on it", then the cause with evidence
 @AutoDev what's a good pizza place?                "Sorry, I can't help with that one..."
 @AutoDev status
+@AutoDev pause                                     (owner) go quiet in this chat
+@AutoDev resume                                    (owner) take the chat back
 @AutoDev cancel J-1a2b3c
 @AutoDev help
 ```
@@ -144,6 +166,7 @@ This was built and tested on a Mac with no Copilot CLI and no Teams. Treat these
 
 - The Copilot CLI options used (`-p`, `--agent`, `--model`, `--allow-all-tools`, `--add-dir`). They are all in the config, so a different spelling needs no code change.
 - The hook-up to your Teams skill, in either transport.
+- That your Teams skill reports the sender of your own messages with the same display name you put in `owners`. If it differs, typing will not pause the watcher; check `from` in what the skill returns.
 - Whether Copilot CLI starts a custom agent with `-p` and `--agent` from the watcher folder as assumed, and whether an agent file's `tools` list limits it as intended.
 - How well the front desk separates project questions from everything else, and picks between agents, on your team's real messages. Read `state/audit.jsonl` (`off-topic` and `queued` events) for the first days.
 - Auto-Developer running a whole ticket unattended.

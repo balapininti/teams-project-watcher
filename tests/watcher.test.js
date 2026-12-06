@@ -242,3 +242,61 @@ test('off-topic gets one polite line by default; project work nothing on offer c
   ]);
   assert.equal(t.watcher.jobs.list.length, 0);
 });
+
+test('the owner typing pauses the chat; work goes on, replies are held, and resume hands the chat back', async () => {
+  let release;
+  const gateOpen = new Promise((resolve) => { release = resolve; });
+  const t = setup(async (prompt) => {
+    if (isTriage(prompt)) return verdict('question');
+    await gateOpen;
+    return '[[WATCHER:DONE]]\nIn OrderService.';
+  }, { cfg: { owners: ['Bala'] } });
+  await t.watcher.pass();
+  t.transport.say(t.chat, 'Sam', '@AutoDev where is the total computed?');
+  await t.watcher.pass(); // the job is running, waiting on the model
+
+  t.transport.say(t.chat, 'Bala', 'Sam, I will answer this one myself.');
+  await t.watcher.pass();
+  assert.deepEqual(t.posts(), ['[AutoDev] Bala is answering here now, so I will stay quiet. To hand the chat back to me: @AutoDev resume']);
+
+  release();
+  await t.watcher.drain();
+  t.transport.say(t.chat, 'Sam', '@AutoDev and where is tax computed?');
+  t.transport.say(t.chat, 'Sam', '@AutoDev resume');
+  await t.watcher.pass();
+  await t.watcher.drain();
+  assert.equal(t.posts().length, 1, 'nothing is posted, sorted or resumed by someone else while a person has the chat');
+  assert.equal(t.watcher.jobs.list.length, 1);
+  assert.equal(t.watcher.jobs.list[0].status, 'done', 'work that was running finished; its reply is held');
+
+  t.transport.say(t.chat, 'Bala', '@AutoDev resume');
+  await t.watcher.pass();
+  assert.match(t.posts()[1], /watching this chat again\. 1 update\(s\) from while I was quiet follow\. Messages sent while I was quiet were not picked up/);
+  assert.equal(t.posts()[2], '[AutoDev] In OrderService.');
+  await t.send('Sam', '@AutoDev and where is tax computed?');
+  assert.equal(t.watcher.jobs.list.length, 2, 'after resume, requests are picked up again');
+});
+
+test('a pause survives a restart, can be asked for, stops the clock on a question, and can end by itself', async () => {
+  const t = setup((prompt) => (isTriage(prompt) ? verdict('ticket') : '[[WATCHER:NEEDS_INPUT]]\nWhich release branch?'), { cfg: { owners: ['Bala'], takeover: { resumeAfterMinutes: 30 } } });
+  await t.send('Priya', '@AutoDev implement S-12');
+  assert.equal(t.watcher.jobs.list[0].status, 'awaiting_input');
+  await t.send('Sam', '@AutoDev pause');
+  assert.match(t.posts().at(-1), /only Bala can pause or resume me/);
+  await t.send('Bala', '@AutoDev pause');
+  assert.match(t.posts().at(-1), /Bala is answering here now/);
+
+  const again = setup(() => verdict('none', false), { stateDir: t.stateDir, cfg: { owners: ['Bala'], takeover: { resumeAfterMinutes: 30 } } });
+  assert.equal(again.watcher.paused(again.chat), true, 'the pause is in the saved state');
+
+  t.advance(20);
+  await t.send('Priya', 'release/2.15');
+  assert.equal(t.watcher.jobs.list[0].status, 'awaiting_input', 'the answer was not taken');
+  t.advance(50); // past the 60 minute limit for a question, and past the 30 minute pause
+  await t.watcher.pass();
+  assert.equal(t.watcher.paused(t.chat), false);
+  assert.match(t.posts().at(-1), /watching this chat again/);
+  assert.equal(t.watcher.jobs.list[0].status, 'awaiting_input', 'the question did not run out while nobody could answer it');
+  await t.send('Priya', 'release/2.15');
+  assert.equal(t.watcher.jobs.list[0].turns.at(-2).text, 'release/2.15');
+});

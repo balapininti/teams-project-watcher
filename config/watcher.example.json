@@ -1,5 +1,7 @@
 {
   "botName": "AutoDev",
+  "owners": ["Replace With Your Teams Display Name"],
+  "takeover": { "pauseOnOwnerMessage": true, "pauseCommand": "pause", "resumeCommand": "resume", "announce": true, "resumeAfterMinutes": null },
   "triggers": ["autodev bot"],
   "offTopic": "decline",
   "personApproval": false,

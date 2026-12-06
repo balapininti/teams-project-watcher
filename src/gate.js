@@ -11,15 +11,28 @@ export function mentionPattern(cfg) {
   return new RegExp(`(^|[^\\w])@?(${names})(?![\\w])[,:]?`, 'i');
 }
 
+/** The person whose Teams account the watcher posts from. Their own typing has no reply prefix. */
+export function isOwner(message, cfg) {
+  const from = String(message.from ?? '').trim().toLowerCase();
+  return cfg.owners.some((name) => name.trim().toLowerCase() === from);
+}
+
+/** Who may pause and resume: the owners, or anyone in the chat when no owner is configured. */
+export function mayControl(message, cfg) {
+  return cfg.owners.length === 0 || isOwner(message, cfg);
+}
+
 export function isOwn(message, cfg) {
   return message.from === cfg.botName || String(message.text).trimStart().startsWith(cfg.replyPrefix);
 }
 
 /**
+ * `paused` is true while a person has taken the chat over. Then only "resume" gets through.
  * @returns {{ kind: 'ignore', why: string } | { kind: 'answer', job: object, text: string }
- *   | { kind: 'command', name: string, arg: string|null } | { kind: 'request', text: string }}
+ *   | { kind: 'command', name: string, arg: string|null } | { kind: 'request', text: string }
+ *   | { kind: 'takeover' }}
  */
-export function gate(message, chat, cfg, jobs) {
+export function gate(message, chat, cfg, jobs, paused = false) {
   if (isOwn(message, cfg)) return { kind: 'ignore', why: 'own message' };
   const raw = String(message.text ?? '').trim();
   if (!raw) return { kind: 'ignore', why: 'empty' };
@@ -27,6 +40,13 @@ export function gate(message, chat, cfg, jobs) {
   const mentioned = pattern.test(raw);
   const addressed = mentioned || !chat.mentionRequired;
   const text = raw.replace(pattern, '$1').trim();
+
+  // Pause and resume must name the bot, even in a chat where a mention is not otherwise needed.
+  const control = mentioned ? new RegExp(`^(${escape(cfg.takeover.pauseCommand)}|${escape(cfg.takeover.resumeCommand)})\\s*[.!?]?$`, 'i').exec(text) : null;
+  if (control) return { kind: 'command', name: control[1].toLowerCase() === cfg.takeover.resumeCommand.toLowerCase() ? 'resume' : 'pause', arg: null };
+  if (paused) return { kind: 'ignore', why: 'paused' };
+  // The account owner typing to people in the chat, not to the bot: they are answering themselves.
+  if (cfg.takeover.pauseOnOwnerMessage && isOwner(message, cfg) && !mentioned) return { kind: 'takeover' };
 
   const command = addressed ? /^(status|help|cancel)\b\s*(J-[0-9a-f]+)?\s*[.!?]?$/i.exec(text) : null;
   if (command) return { kind: 'command', name: command[1].toLowerCase(), arg: command[2] ?? null };

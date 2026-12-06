@@ -10,7 +10,7 @@
  */
 import path from 'node:path';
 import { capabilities } from './capabilities.js';
-import { gate } from './gate.js';
+import { gate, mayControl } from './gate.js';
 import { Jobs } from './jobs.js';
 import { clip, redact } from './redact.js';
 import { appendLine, readJson, writeJson } from './store.js';
@@ -18,6 +18,8 @@ import { triage } from './triage.js';
 import { runTurn } from './worker.js';
 
 const SEEN = 500;
+/** Replies kept per chat while a person has taken it over. */
+const HELD = 50;
 
 export class Watcher {
   constructor({ cfg, transport, runCopilot, now = () => new Date(), log = () => {} }) {
@@ -42,7 +44,15 @@ export class Watcher {
     return this.cfg.chats.find((chat) => chat.id === job.chatId);
   }
 
-  async say(chat, text, replyTo) {
+  /** Posts to a chat. While a person has taken the chat over, the message is kept and posted on resume. */
+  async say(chat, text, replyTo, { evenIfPaused = false } = {}) {
+    const mark = this.checkpoints[chat.id];
+    if (mark?.paused && !evenIfPaused) {
+      mark.held = [...(mark.held ?? []), { text, replyTo }].slice(-HELD);
+      writeJson(this.checkpointFile, this.checkpoints);
+      this.audit('held', { chat: chat.id });
+      return;
+    }
     const body = `${this.cfg.replyPrefix} ${clip(redact(text), this.cfg.limits.replyChars)}`;
     try {
       await this.transport.post(chat, body, { replyTo });
@@ -51,8 +61,44 @@ export class Watcher {
     }
   }
 
+  paused(chat) {
+    return Boolean(this.checkpoints[chat.id]?.paused);
+  }
+
+  /** A person takes the chat over: nothing is sorted, started or posted there until resume. */
+  async pause(chat, by, why, replyTo) {
+    const mark = this.checkpoints[chat.id];
+    if (mark.paused) return;
+    mark.paused = { at: this.iso(), by, why };
+    writeJson(this.checkpointFile, this.checkpoints);
+    this.audit('paused', { chat: chat.id, by, why });
+    if (this.cfg.takeover.announce) {
+      await this.say(chat, `${by} is answering here now, so I will stay quiet. To hand the chat back to me: @${this.cfg.botName} ${this.cfg.takeover.resumeCommand}`, replyTo, { evenIfPaused: true });
+    }
+  }
+
+  async resume(chat, by, replyTo) {
+    const mark = this.checkpoints[chat.id];
+    if (!mark.paused) return this.say(chat, 'I am already watching this chat.', replyTo);
+    const held = mark.held ?? [];
+    delete mark.paused;
+    delete mark.held;
+    writeJson(this.checkpointFile, this.checkpoints);
+    this.audit('resumed', { chat: chat.id, by, held: held.length });
+    // A question asked before the pause gets its full time to be answered again.
+    const deadline = new Date(this.now().getTime() + this.cfg.limits.inputMinutes * 60_000).toISOString();
+    for (const job of this.jobs.list) if (job.chatId === chat.id && job.status === 'awaiting_input') this.jobs.update(job, { inputDeadline: deadline }, this.iso());
+    await this.say(chat, `I am watching this chat again.${held.length ? ` ${held.length} update(s) from while I was quiet follow.` : ''} Messages sent while I was quiet were not picked up; send them again if you still need them.`, replyTo);
+    for (const entry of held) await this.say(chat, entry.text, entry.replyTo);
+  }
+
   async pass() {
-    for (const chat of this.cfg.chats) await this.pollChat(chat);
+    for (const chat of this.cfg.chats) {
+      await this.pollChat(chat);
+      const since = this.checkpoints[chat.id]?.paused?.at;
+      const limit = this.cfg.takeover.resumeAfterMinutes;
+      if (since && limit && this.now() - new Date(since) > limit * 60_000) await this.resume(chat, 'the time limit');
+    }
     await this.expire();
     this.startQueued();
   }
@@ -84,8 +130,12 @@ export class Watcher {
   }
 
   async handle(chat, message) {
-    const decision = gate(message, chat, this.cfg, this.jobs.list);
-    if (decision.kind === 'ignore') return;
+    const decision = gate(message, chat, this.cfg, this.jobs.list, this.paused(chat));
+    if (decision.kind === 'ignore') {
+      if (decision.why === 'paused') this.audit('skipped-while-paused', { chat: chat.id, message: message.id });
+      return;
+    }
+    if (decision.kind === 'takeover') return this.pause(chat, message.from, 'typed in the chat', message.id);
     if (decision.kind === 'command') return this.command(chat, message, decision);
     if (decision.kind === 'answer') {
       const job = decision.job;
@@ -128,9 +178,16 @@ export class Watcher {
   }
 
   async command(chat, message, { name, arg }) {
+    if (name === 'pause' || name === 'resume') {
+      if (!mayControl(message, this.cfg)) {
+        if (!this.paused(chat)) await this.say(chat, `Sorry ${message.from}, only ${this.cfg.owners.join(' or ')} can pause or resume me here.`, message.id);
+        return;
+      }
+      return name === 'pause' ? this.pause(chat, message.from, 'asked for a pause', message.id) : this.resume(chat, message.from, message.id);
+    }
     if (name === 'help') {
       const kinds = capabilities(this.cfg, chat.project).map((route) => `- ${route.label ?? route.description}`).join('\n');
-      return this.say(chat, `I help with the ${chat.project} project. Just say what you need in your own words. I can:\n${kinds}\nAlso: "status", "cancel J-xxxxxx".`, message.id);
+      return this.say(chat, `I help with the ${chat.project} project. Just say what you need in your own words. I can:\n${kinds}\nAlso: "status", "cancel J-xxxxxx", "${this.cfg.takeover.pauseCommand}" and "${this.cfg.takeover.resumeCommand}".`, message.id);
     }
     if (name === 'status') {
       const open = this.jobs.list.filter((job) => job.chatId === chat.id && ['queued', 'running', 'awaiting_input'].includes(job.status));
@@ -217,7 +274,8 @@ export class Watcher {
   async expire() {
     const nowIso = this.iso();
     for (const job of this.jobs.list) {
-      if (job.status === 'awaiting_input' && job.inputDeadline && job.inputDeadline < nowIso) {
+      // Nobody can answer the bot's question while a person has the chat, so the clock stops.
+      if (job.status === 'awaiting_input' && job.inputDeadline && job.inputDeadline < nowIso && !this.checkpoints[job.chatId]?.paused) {
         await this.finish(job, 'blocked', `No answer in ${this.cfg.limits.inputMinutes} minutes, so I stopped waiting. Send the request again to pick it up; work on disk is kept.`);
       }
     }
