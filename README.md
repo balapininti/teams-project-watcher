@@ -60,6 +60,7 @@ policies:
   createDefect: allowed
   updateTicket: allowed
   publishDocs: allowed           # documents to the wiki, through your wiki skill
+  confirmPlan: allowed           # nobody confirms the plan; its two independent evaluations decide
   schemaChanges: prohibited      # the only other value is approval-required, which would stop the job
 monitoring:
   incidentPolicy:
