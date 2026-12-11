@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { capabilities } from './capabilities.js';
 import { loadPrompt, render } from './config.js';
+import { earlier, fence } from './worker.js';
 
 /** The watcher's own folder: Copilot started here finds the front-desk agent in .github/agents. */
 export const WATCHER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -34,13 +35,13 @@ export function findTicket(text, project) {
   return new RegExp(project.ticketPattern, 'i').exec(text)?.[0] ?? null;
 }
 
-const fence = (text) => String(text).replace(/<\/?chat-message/gi, '<chat-message-text');
-
 /**
- * @returns {Promise<{ ok: true, projectRelated: boolean, route: object|null, ticket: string|null, summary: string }
+ * `context` is what was said in the chat before the message. `waiting` is a job that asked this person a
+ * question and has no answer yet; the front desk then also says whether the message is that answer.
+ * @returns {Promise<{ ok: true, projectRelated: boolean, route: object|null, ticket: string|null, summary: string, answersWaiting: boolean }
  *   | { ok: false, why: string }>}
  */
-export async function triage({ cfg, runCopilot, chat, message, text }) {
+export async function triage({ cfg, runCopilot, chat, message, text, context = [], waiting = null }) {
   const project = cfg.projects[chat.project];
   const offered = capabilities(cfg, chat.project);
   const prompt = render(loadPrompt(cfg, 'triage'), {
@@ -50,6 +51,11 @@ export async function triage({ cfg, runCopilot, chat, message, text }) {
     routes: offered.map((route) => `- ${route.id}: ${route.description}`).join('\n'),
     from: fence(message.from),
     text: fence(text),
+    context: earlier(context),
+    waiting: waiting ? render(loadPrompt(cfg, 'triage-waiting'), {
+      jobId: waiting.id, kind: waiting.routeId, from: fence(message.from), ticket: waiting.ticket ?? '',
+      question: fence(waiting.turns.findLast((turn) => turn.role === 'agent')?.text ?? ''),
+    }).trim() : 'No job is waiting for a reply from this person.',
   });
   const result = await runCopilot({ prompt, agent: cfg.copilot.triageAgent, cwd: cfg.copilot.triageCwd ?? WATCHER_ROOT, args: cfg.copilot.triageArgs ?? [], timeoutMs: cfg.limits.triageSeconds * 1000, tag: 'triage' });
   if (result.code !== 0) return { ok: false, why: `triage run failed (${result.timedOut ? 'timed out' : result.code})` };
@@ -62,5 +68,7 @@ export async function triage({ cfg, runCopilot, chat, message, text }) {
   const projectRelated = verdict.projectRelated && route !== null;
   // The ticket comes from the message itself, never from the model's say-so.
   const ticket = findTicket(text, project);
-  return { ok: true, projectRelated, unmatched, route: projectRelated ? route : null, ticket, summary: String(verdict.summary ?? '').slice(0, 200) };
+  // Only a plain "false" takes a reply away from the job that asked for it.
+  const answersWaiting = Boolean(waiting) && verdict.answersWaiting !== false;
+  return { ok: true, answersWaiting, projectRelated, unmatched, route: projectRelated ? route : null, ticket, summary: String(verdict.summary ?? '').slice(0, 200) };
 }

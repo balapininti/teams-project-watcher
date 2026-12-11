@@ -17,7 +17,14 @@ export function parseOutcome(stdout) {
   return { kind: last[1], message };
 }
 
-const fence = (text) => String(text).replace(/<\/?chat-message/gi, '<chat-message-text');
+/** Chat text can never close, or open, one of the data blocks it is shown in. */
+export const fence = (text) => String(text).replace(/<\/?(chat|earlier)-message/gi, '<$1-message-text');
+
+/** Earlier chat messages as data blocks, oldest first. */
+export function earlier(messages) {
+  if (!messages?.length) return '(nothing was said in this chat before the request)';
+  return messages.map((entry) => `<earlier-message from="${fence(entry.from)}" at="${entry.at ?? ''}">\n${fence(entry.text)}\n</earlier-message>`).join('\n\n');
+}
 
 export function conversation(job, maxTurns) {
   const first = job.turns[0];
@@ -29,13 +36,15 @@ export function conversation(job, maxTurns) {
   }).join('\n\n');
 }
 
-export function buildPrompt({ cfg, job, route }) {
+export function buildPrompt({ cfg, job, route, others = '' }) {
   const values = { project: job.project, ticket: job.ticket ?? '', jobId: job.id, requester: job.requester };
   return render(loadPrompt(cfg, 'work'), {
     ...values,
     instructions: render(route.instructions, values),
     replyChars: cfg.limits.replyChars,
     approvalRule: loadPrompt(cfg, cfg.personApproval ? 'approval-person' : 'approval-none').trim(),
+    context: earlier(job.context),
+    others: others || '(no other jobs)',
     conversation: conversation(job, cfg.limits.maxTurns),
   });
 }
@@ -44,12 +53,12 @@ export function buildPrompt({ cfg, job, route }) {
  * One turn. Returns what the job should become; the caller records it and tells the chat.
  * @returns {Promise<{ status: 'done'|'awaiting_input'|'blocked'|'failed'|'cancelled'|'again', message: string }>}
  */
-export async function runTurn({ cfg, runCopilot, job, route, signal }) {
+export async function runTurn({ cfg, runCopilot, job, route, signal, others }) {
   const project = cfg.projects[job.project];
   const values = { jobId: job.id, project: job.project, ticket: job.ticket ?? '' };
   const env = Object.fromEntries(Object.entries({ ...project.env, ...route.env }).map(([key, value]) => [key, render(String(value), values)]));
   const result = await runCopilot({
-    prompt: buildPrompt({ cfg, job, route }), agent: route.agent ?? null, cwd: route.cwd ?? project.cwd, env,
+    prompt: buildPrompt({ cfg, job, route, others }), agent: route.agent ?? null, cwd: route.cwd ?? project.cwd, env,
     args: route.args ?? [], timeoutMs: cfg.limits.turnMinutes * 60_000, signal, tag: job.id,
   });
   if (result.aborted) return { status: 'cancelled', message: 'Cancelled.' };

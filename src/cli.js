@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** teams-watcher: run | once | status | doctor | say | install */
+/** teams-watcher: run | once | status | logs | doctor | agents | say | install */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import { capabilities, locateAgent } from './capabilities.js';
 import { loadConfig } from './config.js';
 import { createCopilot, spawnCollect } from './copilot.js';
 import { Jobs } from './jobs.js';
+import { follow, latestLog, logFile, logsDir, tailText } from './runlog.js';
 import { acquireLock } from './store.js';
 import { createTransport } from './transport/index.js';
 import { Watcher } from './watcher.js';
@@ -23,9 +24,17 @@ const configPath = option('config') ?? process.env.WATCHER_CONFIG ?? path.join(r
 const log = (line) => console.error(`${new Date().toISOString()} ${line}`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const flag = (name) => argv.includes(`--${name}`);
+
+/** For `run --verbose`: every line a job prints, in this window, with the job it belongs to. */
+function echo(tag, text) {
+  if (tag === 'triage') return;
+  for (const line of text.split(/\r?\n/)) if (line.trim()) console.error(`  ${tag} | ${line}`);
+}
+
 function build() {
   const cfg = loadConfig(configPath);
-  const runCopilot = createCopilot(cfg);
+  const runCopilot = createCopilot(cfg, { echo: flag('verbose') ? echo : undefined });
   return { cfg, runCopilot, transport: createTransport(cfg, runCopilot) };
 }
 
@@ -49,6 +58,7 @@ async function main() {
         await watcher.drain();
       } else {
         log(`watching ${cfg.chats.length} chat(s) every ${cfg.pollSeconds}s as ${cfg.botName}`);
+        log(`what each job is asked and prints is in ${logsDir(cfg)}; in a second window: node src/cli.js logs --follow${flag('verbose') ? '' : ' (or start with: run --verbose)'}`);
         while (!stopping) {
           await watcher.pass();
           await sleep(cfg.pollSeconds * 1000);
@@ -63,9 +73,50 @@ async function main() {
 
   if (command === 'status') {
     const cfg = loadConfig(configPath);
-    const jobs = new Jobs(cfg.stateDir).list.map(({ id, project, routeId, ticket, status, requester, updatedAt, result }) => ({ id, project, route: routeId, ticket, status, requester, updatedAt, result }));
-    console.log(JSON.stringify({ ok: true, jobs }, null, 2));
+    const all = new Jobs(cfg.stateDir).list;
+    const jobs = (flag('all') ? all : all.slice(-20)).map(({ id, project, routeId, ticket, status, requester, updatedAt, result, turns }) => ({
+      id, project, route: routeId, ticket, status, requester, updatedAt,
+      minutesInState: Math.round((Date.now() - new Date(updatedAt)) / 60_000),
+      asked: String(turns?.[0]?.text ?? '').slice(0, 200), result, log: logFile(cfg, id),
+    }));
+    console.log(JSON.stringify({ ok: true, shown: jobs.length, total: all.length, jobs }, null, 2));
     return;
+  }
+
+  if (command === 'logs') {
+    // What a job was asked and what it printed. With no job id: the job that wrote last.
+    const cfg = loadConfig(configPath);
+    const id = argv[1] && !argv[1].startsWith('--') ? argv[1] : null;
+    const lines = Number(option('lines') ?? 60);
+    const pick = () => (id ? logFile(cfg, id.toLowerCase() === 'triage' ? 'triage' : new Jobs(cfg.stateDir).get(id)?.id ?? id) : latestLog(cfg, { jobsOnly: true }));
+    let file = pick();
+    if (!file || !fs.existsSync(file)) {
+      if (!flag('follow') || id) throw new Error(id ? `No log for ${id} in ${logsDir(cfg)}. "status" lists the jobs.` : `No job has run yet; logs appear in ${logsDir(cfg)}.`);
+      console.error('waiting for the first job to start...');
+      while (!file) {
+        await sleep(1000);
+        file = pick();
+      }
+    }
+    console.error(`--- ${file}`);
+    process.stdout.write(tailText(file, lines));
+    if (!flag('follow')) return;
+    // Follow this log; with no job id, move on to whichever job writes next.
+    for (;;) {
+      const stop = new AbortController();
+      const current = file;
+      const switcher = id ? null : setInterval(() => {
+        const newest = pick();
+        if (newest && newest !== current) {
+          file = newest;
+          stop.abort();
+        }
+      }, 1000);
+      await follow(current, (text) => process.stdout.write(text), { signal: stop.signal });
+      clearInterval(switcher);
+      console.error(`\n--- ${file}`);
+      process.stdout.write(tailText(file, 20));
+    }
   }
 
   if (command === 'doctor') {
@@ -78,7 +129,7 @@ async function main() {
       checks.push({ check: 'config', ok: false, detail: error.message });
     }
     if (cfg) {
-      for (const name of ['triage', 'work', ...(cfg.transport.type === 'copilot-skill' ? ['teams-read', 'teams-post'] : [])]) {
+      for (const name of ['triage', 'triage-waiting', 'work', ...(cfg.transport.type === 'copilot-skill' ? ['teams-read', 'teams-post'] : [])]) {
         const file = path.join(cfg.promptsDir, `${name}.md`);
         checks.push({ check: `prompt ${name}`, ok: fs.existsSync(file), detail: file });
       }
@@ -136,9 +187,11 @@ async function main() {
 
   console.log(`teams-watcher <command> [--config <file>]
 
-  run       watch the chats until stopped
+  run       watch the chats until stopped; --verbose also prints every line the jobs print
   once      one pass, then wait for the jobs it started (for Task Scheduler)
-  status    jobs and their states, as JSON
+  status    the last 20 jobs (--all for every job): state, minutes in it, what was asked, its log file
+  logs      what a job was asked and printed: logs [J-xxxxxx|triage] [--follow] [--lines N]
+            with no job id, the job that wrote last; --follow keeps printing, also while the watcher runs
   doctor    check the config, prompts, project folders, every agent a job would start, and the copilot command
   agents    what is on offer in each project: the routes, and the agents found on disk
   say       file transport only: --text "<message>" [--from <name>] [--chat <id>]

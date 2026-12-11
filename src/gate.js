@@ -28,7 +28,7 @@ export function isOwn(message, cfg) {
 
 /**
  * `paused` is true while a person has taken the chat over. Then only "resume" gets through.
- * @returns {{ kind: 'ignore', why: string } | { kind: 'answer', job: object, text: string }
+ * @returns {{ kind: 'ignore', why: string } | { kind: 'answer', job: object, text: string, addressed: boolean }
  *   | { kind: 'command', name: string, arg: string|null } | { kind: 'request', text: string }
  *   | { kind: 'takeover' }}
  */
@@ -53,7 +53,7 @@ export function gate(message, chat, cfg, jobs, paused = false) {
 
   // A question the bot asked is answered by the person who made the request, in the same chat.
   const waiting = jobs.find((job) => job.chatId === chat.id && job.status === 'awaiting_input' && job.requester === message.from);
-  if (waiting && (addressed || !cfg.answersNeedMention)) return { kind: 'answer', job: waiting, text };
+  if (waiting && (addressed || !cfg.answersNeedMention)) return { kind: 'answer', job: waiting, text, addressed };
 
   if (!addressed) return { kind: 'ignore', why: 'not addressed' };
   if (!text) return { kind: 'ignore', why: 'mention only' };

@@ -11,6 +11,7 @@ const LIMITS = {
   reprompts: 2, // times a run that ended without an outcome is sent back
   maxTurns: 20, // conversation entries passed to a run
   replyChars: 3500,
+  contextMessages: 12, // earlier chat messages shown to the front desk and to a job; 0 shows none
 };
 
 export function loadConfig(file) {
