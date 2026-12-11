@@ -10,16 +10,23 @@
  */
 import path from 'node:path';
 import { capabilities } from './capabilities.js';
-import { gate, mayControl } from './gate.js';
-import { Jobs } from './jobs.js';
+import { gate, isOwn, mayControl } from './gate.js';
+import { ACTIVE, Jobs } from './jobs.js';
 import { clip, redact } from './redact.js';
 import { appendLine, readJson, writeJson } from './store.js';
 import { triage } from './triage.js';
-import { runTurn } from './worker.js';
+import { fence, runTurn } from './worker.js';
 
 const SEEN = 500;
 /** Replies kept per chat while a person has taken it over. */
 const HELD = 50;
+/** Chat messages remembered per chat, and how much of each, as context for later requests. */
+const HISTORY = 40;
+const HISTORY_CHARS = 1500;
+/** Other jobs of the chat a job is told about. */
+const OTHERS = 8;
+
+const minutes = (ms) => `${Math.max(0, Math.round(ms / 60_000))} min`;
 
 export class Watcher {
   constructor({ cfg, transport, runCopilot, now = () => new Date(), log = () => {} }) {
@@ -27,6 +34,8 @@ export class Watcher {
     this.jobs = new Jobs(cfg.stateDir);
     this.checkpointFile = path.join(cfg.stateDir, 'checkpoints.json');
     this.checkpoints = readJson(this.checkpointFile, {});
+    this.historyFile = path.join(cfg.stateDir, 'history.json');
+    this.history = readJson(this.historyFile, {});
     this.active = new Map(); // job id -> { promise, abort }
     for (const job of this.jobs.recover(this.iso())) this.audit('recovered', { job: job.id });
   }
@@ -38,6 +47,37 @@ export class Watcher {
   audit(event, data = {}) {
     appendLine(path.join(this.cfg.stateDir, 'audit.jsonl'), { at: this.iso(), event, ...data });
     this.log(`${event} ${JSON.stringify(data)}`);
+  }
+
+  /** Keeps what was said in a chat, so a later request can be read in its context. */
+  remember(chat, { id = null, from, text, at }) {
+    if (!this.cfg.limits.contextMessages) return;
+    const entry = { id, from: String(from ?? ''), text: clip(redact(String(text ?? '')), HISTORY_CHARS), at: at ?? this.iso() };
+    if (!entry.text) return;
+    this.history[chat.id] = [...(this.history[chat.id] ?? []), entry].slice(-HISTORY);
+    writeJson(this.historyFile, this.history);
+  }
+
+  /** The last messages of a chat before the given one. */
+  recent(chat, exceptId) {
+    const count = this.cfg.limits.contextMessages;
+    if (!count) return [];
+    return (this.history[chat.id] ?? []).filter((entry) => entry.id !== exceptId).slice(-count).map(({ from, text, at }) => ({ from, text, at }));
+  }
+
+  /** What else is going on in a job's chat: one line per other job that is open or ended lately. */
+  others(job) {
+    const now = this.now();
+    const lines = this.jobs.list
+      .filter((other) => other !== job && other.chatId === job.chatId && (ACTIVE.includes(other.status) || now - new Date(other.updatedAt) < 24 * 3_600_000))
+      .slice(-OTHERS)
+      .map((other) => {
+        const asked = clip(redact(other.turns[0]?.text ?? ''), 200).replace(/\s+/g, ' ');
+        const last = other.turns.findLast((turn) => turn.role === 'agent');
+        const said = last ? ` Its last message to the chat (${last.kind}): "${clip(redact(last.text), 400).replace(/\s+/g, ' ')}"` : '';
+        return `- ${other.id} (${other.routeId}${other.ticket ? ` ${other.ticket}` : ''}): ${other.status.replace('_', ' ')} for ${minutes(now - new Date(other.updatedAt))}; asked by ${fence(other.requester)} at ${other.createdAt}: "${fence(asked)}".${fence(said)}`;
+      });
+    return lines.join('\n');
   }
 
   chatOf(job) {
@@ -56,6 +96,7 @@ export class Watcher {
     const body = `${this.cfg.replyPrefix} ${clip(redact(text), this.cfg.limits.replyChars)}`;
     try {
       await this.transport.post(chat, body, { replyTo });
+      this.remember(chat, { from: this.cfg.botName, text });
     } catch (error) {
       this.audit('post-failed', { chat: chat.id, error: String(error.message) });
     }
@@ -105,7 +146,12 @@ export class Watcher {
 
   async pollChat(chat) {
     // A chat seen for the first time starts from now: history is never answered.
-    const mark = this.checkpoints[chat.id] ?? (this.checkpoints[chat.id] = { since: this.iso(), seen: [] });
+    let mark = this.checkpoints[chat.id];
+    if (!mark) {
+      // Saved at once: a watcher started per pass ("once") must not move the starting point on every run.
+      mark = this.checkpoints[chat.id] = { since: this.iso(), seen: [] };
+      writeJson(this.checkpointFile, this.checkpoints);
+    }
     let messages;
     try {
       messages = await this.transport.read(chat, mark.since);
@@ -117,6 +163,8 @@ export class Watcher {
       .filter((message) => message?.id && !mark.seen.includes(message.id) && (!message.at || message.at >= mark.since))
       .sort((a, b) => String(a.at).localeCompare(String(b.at)));
     for (const message of fresh) {
+      // The bot's own posts are remembered when they are made, not when they are read back.
+      if (!isOwn(message, this.cfg)) this.remember(chat, message);
       try {
         await this.handle(chat, message);
       } catch (error) {
@@ -137,7 +185,18 @@ export class Watcher {
     }
     if (decision.kind === 'takeover') return this.pause(chat, message.from, 'typed in the chat', message.id);
     if (decision.kind === 'command') return this.command(chat, message, decision);
-    if (decision.kind === 'answer') {
+    const context = this.recent(chat, message.id);
+    let verdict = null;
+    if (decision.kind === 'answer' && decision.addressed) {
+      // The person may be asking for something else while a job waits for them. The front desk says which;
+      // when it cannot, the message stays what it was before: the answer.
+      const sorted = await triage({ cfg: this.cfg, runCopilot: this.runCopilot, chat, message, text: decision.text, context, waiting: decision.job });
+      if (sorted.ok && !sorted.answersWaiting && (sorted.route || sorted.unmatched)) {
+        verdict = sorted;
+        this.audit('not-an-answer', { job: decision.job.id, message: message.id, summary: sorted.summary });
+      }
+    }
+    if (decision.kind === 'answer' && !verdict) {
       const job = decision.job;
       job.turns.push({ role: 'requester', from: message.from, text: decision.text, at: message.at ?? this.iso() });
       this.jobs.update(job, { status: 'queued', inputDeadline: null }, this.iso());
@@ -145,7 +204,7 @@ export class Watcher {
       return;
     }
 
-    const verdict = await triage({ cfg: this.cfg, runCopilot: this.runCopilot, chat, message, text: decision.text });
+    verdict ??= await triage({ cfg: this.cfg, runCopilot: this.runCopilot, chat, message, text: decision.text, context });
     if (!verdict.ok) {
       this.audit('triage-failed', { chat: chat.id, message: message.id, why: verdict.why });
       return this.say(chat, 'I could not work out what you need. Please say it again in one or two plain sentences.', message.id);
@@ -167,7 +226,7 @@ export class Watcher {
     if (route.requiresTicket && !verdict.ticket) {
       return this.say(chat, `Which ticket is this for? Send the request again with the ticket id in it.`, message.id);
     }
-    const { job, created } = this.jobs.create({ chat, message, route, ticket: verdict.ticket, text: decision.text, now: this.iso() });
+    const { job, created } = this.jobs.create({ chat, message, route, ticket: verdict.ticket, text: decision.text, now: this.iso(), context });
     if (!created) return;
     this.audit('queued', { job: job.id, route: route.id, agent: route.agent ?? null, discovered: Boolean(route.discovered), ticket: job.ticket, from: message.from, summary: verdict.summary });
     if (!route.quiet) {
@@ -191,7 +250,7 @@ export class Watcher {
     }
     if (name === 'status') {
       const open = this.jobs.list.filter((job) => job.chatId === chat.id && ['queued', 'running', 'awaiting_input'].includes(job.status));
-      const lines = open.map((job) => `${job.id} ${job.ticket ?? `"${clip(job.turns[0]?.text ?? '', 60)}"`}: ${job.status.replace('_', ' ')} (asked by ${job.requester})`);
+      const lines = open.map((job) => `${job.id} ${job.ticket ?? `"${clip(job.turns[0]?.text ?? '', 60)}"`}: ${job.status.replace('_', ' ')} for ${minutes(this.now() - new Date(job.updatedAt))} (asked by ${job.requester})`);
       return this.say(chat, lines.length ? lines.join('\n') : 'Nothing is running or queued for this chat.', message.id);
     }
     const job = arg ? this.jobs.get(arg) : null;
@@ -244,7 +303,7 @@ export class Watcher {
         return this.finish(job, 'failed', `Stopped: the job passed its ${this.cfg.limits.jobMinutes} minute limit. Work done so far is kept on disk.`);
       }
       this.audit('turn', { job: job.id, route: route.id, reprompts: job.reprompts });
-      const turn = await runTurn({ cfg: this.cfg, runCopilot: this.runCopilot, job, route, signal });
+      const turn = await runTurn({ cfg: this.cfg, runCopilot: this.runCopilot, job, route, signal, others: this.others(job) });
       if (turn.status === 'again') {
         job.turns.push({ role: 'system', text: turn.message, at: this.iso() });
         this.jobs.update(job, { reprompts: job.reprompts + 1 }, this.iso());

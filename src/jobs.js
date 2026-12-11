@@ -20,7 +20,7 @@ export class Jobs {
   }
 
   /** One job per chat message, however many times the message is delivered. */
-  create({ chat, message, route, ticket, text, now }) {
+  create({ chat, message, route, ticket, text, now, context = [] }) {
     const existing = this.list.find((job) => job.chatId === chat.id && job.messageId === message.id);
     if (existing) return { job: existing, created: false };
     const job = {
@@ -28,6 +28,8 @@ export class Jobs {
       chatId: chat.id, messageId: message.id, project: chat.project, routeId: route.id, ticket,
       requester: message.from, status: 'queued', started: false, reprompts: 0,
       turns: [{ role: 'requester', from: message.from, text, at: message.at ?? now }],
+      // What was said in the chat just before the request: without it "look into that issue" means nothing.
+      context,
       createdAt: now, updatedAt: now, inputDeadline: null, result: null,
     };
     this.list.push(job);

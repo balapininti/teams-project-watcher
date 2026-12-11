@@ -43,7 +43,7 @@ Teams chat  result, question or blocker (secrets masked, length capped)
 Rules carried over from that design:
 
 - **The end of a run is not the end of the job.** Every run must end with `[[WATCHER:DONE]]`, `[[WATCHER:NEEDS_INPUT]]` or `[[WATCHER:BLOCKED]]`. A run that does not is sent back (twice by default), then the job fails and says so in the chat.
-- **A question is the only pause.** `NEEDS_INPUT` posts the question; the requester's next message in that chat is the answer and starts the next run.
+- **A question is the only pause.** `NEEDS_INPUT` posts the question; the requester's next message in that chat is the answer and starts the next run, unless it clearly asks for something else (see "What a job knows about the chat").
 - **Runs own nothing.** Each run is a fresh `copilot -p` process that receives the conversation so far. If the watcher dies, its running jobs are queued again on the next start and told to check what is already done.
 - **One message, one job.** Handled messages are checkpointed one at a time, and a job is keyed by its message, so a message delivered twice does not start two jobs.
 - **Limits.** 60 minutes per run, 240 per job, 60 for an unanswered question, two jobs at once. All are under `limits` in the config.
@@ -138,6 +138,27 @@ There are two ways an agent gets used:
 - `offTopic`: `decline` (the default) answers a message that is not about the project with one fixed, polite line; `silent` says nothing. Either way only messages addressed to the bot are considered.
 - `copilot.triageAgent`: the front-desk agent, `teams-watcher` by default. It is started in the watcher's own folder, where its file lives.
 
+## Seeing what a job is doing
+
+A job has no terminal of its own, so everything it is asked and everything it prints is written, as it happens, to `state/logs/<job id>.log` (the front desk's sorting goes to `state/logs/triage.log`).
+
+```
+node src/cli.js logs --follow            in a second window: follows whichever job is writing, and moves to the next one
+node src/cli.js logs J-1a2b3c            the end of one job's log;  --lines 200 for more;  "logs triage" for the sorting
+node src/cli.js run --verbose            the watcher's own window also prints every line the jobs print
+node src/cli.js status                   the last 20 jobs: state, minutes in it, what was asked, the result, the log file
+```
+
+Each run in a log starts with the exact prompt it was given (`----- asked -----`), then its output, then how it ended and after how long. How much a run prints while it works is up to Copilot CLI; if the log shows only the final answer, add the Copilot option that prints more to `copilot.baseArgs`. The logs hold chat text and are not masked; they stay in `state/`, which git ignores.
+
+In the chat, `status` lists the open jobs and how long each has been in its state. A question such as "are you looking into the outage?" is answered from the job list too.
+
+## What a job knows about the chat
+
+- **The chat before the request.** The watcher keeps the last messages of each chat (chatter not addressed to it and its own replies included) and shows the newest `limits.contextMessages` (12 by default) to the front desk and to the job, as background. "Start looking into that issue" then means the issue described two messages earlier. Set it to `0` to show a job nothing but its own request.
+- **The other jobs of the chat**, with their state and their last message to the chat.
+- **A reply is checked before it is taken as an answer.** While a job waits for a person, that person's next message addressed to the bot is shown to the front desk together with the open question. Only when it clearly asks for something else does it start its own job, and the first job keeps waiting. Anything else, and anything the front desk cannot sort, is the answer, as before.
+
 ## In the chat
 
 ```
@@ -161,7 +182,7 @@ There are two ways an agent gets used:
 - Every job is told to refresh the code before reading or changing it; for ticket work Auto-Developer fetches and creates the ticket's own branch.
 - Programs are started with argument arrays, never through a shell.
 - Replies are masked for tokens, passwords and credentials before posting.
-- Every decision is appended to `state/audit.jsonl`.
+- Every decision is appended to `state/audit.jsonl`, and every run's prompt and output to `state/logs/`.
 
 ## Not yet verified
 
